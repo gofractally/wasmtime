@@ -177,6 +177,13 @@ windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { workspace = true, features = ["param"] }
 
+# regalloc2 0.15.3 with the fixes of gofractally/psibase#2267 (see REVIEW in
+# that issue): the quadratic `blockparam_ins` walk in move insertion, and
+# cooperative cancellation (`run_with_ctx_cancellable`). Remove once a
+# released regalloc2 has both.
+[patch.crates-io]
+regalloc2 = { path = "../regalloc2-scan-fix" }
+
 [profile.release.build-override]
 opt-level = 0
 
