@@ -177,6 +177,15 @@ windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { workspace = true, features = ["param"] }
 
+# regalloc2 0.15.3 with two changes for gofractally/psibase#2267: the fix for
+# the quadratic `blockparam_ins` walk in move insertion, and cooperative
+# cancellation (`run_with_ctx_cancellable`, which cranelift-codegen calls).
+# A crate that depends on this workspace by git must repeat this entry in its
+# own manifest: Cargo only honours the `[patch]` of the top-level workspace.
+# Remove once a released regalloc2 has both changes.
+[patch.crates-io]
+regalloc2 = { path = "../regalloc2-scan-fix" }
+
 [profile.release.build-override]
 opt-level = 0
 
