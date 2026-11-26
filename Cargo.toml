@@ -184,7 +184,7 @@ rustix = { workspace = true, features = ["param"] }
 # own manifest: Cargo only honours the `[patch]` of the top-level workspace.
 # Remove once a released regalloc2 has both changes.
 [patch.crates-io]
-regalloc2 = { path = "../regalloc2-scan-fix" }
+regalloc2 = { git = "https://github.com/gofractally/regalloc2", rev = "bfce51e3d3293eca7626b210e141c7e80d8c07ca" }
 
 [profile.release.build-override]
 opt-level = 0

@@ -3122,6 +3122,7 @@ dependencies = [
 [[package]]
 name = "regalloc2"
 version = "0.15.3"
+source = "git+https://github.com/gofractally/regalloc2?rev=bfce51e3d3293eca7626b210e141c7e80d8c07ca#bfce51e3d3293eca7626b210e141c7e80d8c07ca"
 dependencies = [
  "allocator-api2",
  "bumpalo",
