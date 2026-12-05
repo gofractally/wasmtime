@@ -662,8 +662,13 @@ impl MemoryImageSlot {
                     return Ok(keep_bytes);
                 }
 
-                // Otherwise reset memory back to entirely zeros with an
-                // anonymous backing.
+                // Otherwise (a slot with an image, which off Linux is a
+                // mapping of a file, or nothing to keep) reset memory back to
+                // entirely zeros with an anonymous backing, as always: so a
+                // slot is in one of two states when it is next instantiated,
+                // all anonymous zeros with no image, or zeros in place with no
+                // image, and `instantiate` maps whatever image the next module
+                // has over either.
                 //
                 // Additionally the previous image, if any, is dropped here
                 // since it's no longer applicable to this mapping.
@@ -1549,6 +1554,72 @@ mod test_zero_in_place {
         slot.instantiate(64 << 10, None, &ty, &tunables).unwrap();
         slot.set_heap_limit(SLOT).unwrap();
         assert!(bytes(&mmap, SLOT).iter().all(|b| *b == 0));
+    }
+
+    /// An image of one host page of `byte`, one host page into memory,
+    /// backed by a file (what an image is off Linux).
+    fn image(byte: u8) -> Arc<MemoryImage> {
+        use std::io::Write;
+        let page = crate::runtime::vm::host_page_size();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&vec![byte; page]).unwrap();
+        let file = Arc::new(file);
+        struct Source(Vec<u8>);
+        impl ModuleMemoryImageSource for Source {
+            fn wasm_data(&self) -> &[u8] {
+                &self.0
+            }
+            fn mmap(&self) -> Option<&crate::runtime::vm::MmapVec> {
+                None
+            }
+        }
+        Arc::new(MemoryImage {
+            source: MemoryImageSource::from_file(&file).unwrap(),
+            len: HostAlignedByteCount::new(page).unwrap(),
+            source_offset: 0,
+            linear_memory_offset: HostAlignedByteCount::new(page).unwrap(),
+            module_source: Arc::new(Source(vec![byte; page])),
+            module_source_offset: 0,
+        })
+    }
+
+    /// Every way a slot goes from one module to the next: with an image to
+    /// none, none to an image, an image to another, and the same again. The
+    /// next instance sees its own image where it belongs and zeros
+    /// everywhere else, also after it grew to the whole slot, whatever the
+    /// instance before wrote.
+    #[test]
+    fn nothing_of_one_module_is_left_for_the_next() {
+        let page = crate::runtime::vm::host_page_size();
+        let ty = dummy_memory();
+        let tunables = Tunables {
+            memory_reservation: 4 << 30,
+            ..Tunables::default_miri()
+        };
+        let tunables = MemoryTunables::new(&tunables, MemoryKind::LinearMemory);
+        let keep = HostAlignedByteCount::new(256 << 10).unwrap();
+        let (a, b) = (image(0x11), image(0x22));
+        let order: [Option<&Arc<MemoryImage>>; 8] =
+            [Some(&a), None, None, Some(&a), Some(&b), Some(&b), None, Some(&b)];
+        for used in [192 << 10, 1 << 20] {
+            let (mmap, mut slot) = slot();
+            for (i, image) in order.iter().enumerate() {
+                slot.instantiate(64 << 10, *image, &ty, &tunables).unwrap();
+                let expected = |at: usize| match image {
+                    Some(image) if (page..2 * page).contains(&at) => image.module_source.wasm_data()[0],
+                    _ => 0,
+                };
+                slot.set_heap_limit(SLOT).unwrap();
+                let memory = bytes(&mmap, SLOT);
+                if let Some(at) = (0..SLOT).find(|&at| memory[at] != expected(at)) {
+                    panic!("step {i}, used {used}: byte {at} is {:#x}, not {:#x}", memory[at], expected(at));
+                }
+                // What this module leaves behind.
+                slot.set_heap_limit(used).unwrap();
+                bytes(&mmap, used).fill(0xa5);
+                slot.clear_and_remain_ready(None, keep, |_, _| unreachable!()).unwrap();
+            }
+        }
     }
 
     #[test]
