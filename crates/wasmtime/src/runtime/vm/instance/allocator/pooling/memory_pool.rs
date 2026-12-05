@@ -413,19 +413,15 @@ impl MemoryPool {
             .minimum_byte_size()
             .expect("min size checked in validation");
 
-        // If instantiation fails, we can propagate the error
-        // upward and drop the slot. This will cause the Drop
-        // handler to attempt to map the range with PROT_NONE
-        // memory, to reserve the space while releasing any
-        // stale mappings. The next use of this slot will then
-        // create a new slot that will try to map over
-        // this, returning errors as well if the mapping
-        // errors persist. The unmap-on-drop is best effort;
-        // if it fails, then we can still soundly continue
-        // using the rest of the pool and allowing the rest of
-        // the process to continue, because we never perform a
-        // mmap that would leave an open space for someone
-        // else to come in and map something.
+        // If instantiation fails, we can propagate the error upward and
+        // drop the slot. Its entry stays `ImageSlot::Unknown` (what
+        // `take_memory_image_slot` left there), so the next use of this
+        // slot maps anonymous memory over all of it before anything else,
+        // returning errors as well if the mapping errors persist. We can
+        // still soundly continue using the rest of the pool and allowing
+        // the rest of the process to continue, because we never perform a
+        // mmap that would leave an open space for someone else to come in
+        // and map something.
         let initial_size = usize::try_from(initial_size).unwrap();
         slot.instantiate(initial_size, image, ty, &memory_tunables)?;
 
@@ -596,6 +592,37 @@ impl MemoryPool {
         for (stripe_index, stripe) in self.stripes.iter().enumerate() {
             let taken = stripe.allocator.take_resident_warm_slots();
             if taken.is_empty() {
+                continue;
+            }
+
+            // Where the kernel cannot put memory back (`DecommitBehavior::Zero`)
+            // a slot's resident bytes are zeros written in place below its
+            // accessible size, and what releases them is a fresh mapping. That
+            // has to go through the slot's own state: a mapping made behind
+            // its back would leave the slot recording an accessible size and
+            // protections that are no longer there (`decommit_pages` maps the
+            // whole range read/write off Linux, guard region included). So
+            // each slot is reset as a slot of unknown state is, with
+            // anonymous memory over all of it, and goes back knowing that
+            // nothing of it is accessible. A slot whose reset fails stays
+            // `Unknown` and is reset again when it is next used.
+            //
+            // (This covers a platform if and only if its `decommit_behavior`
+            // is `Zero`. Windows was not looked at for this change.)
+            if matches!(crate::vm::sys::vm::decommit_behavior(), crate::vm::sys::DecommitBehavior::Zero) {
+                for (id, bytes_resident) in taken {
+                    if bytes_resident != 0 {
+                        let index = StripedAllocationIndex(id.0)
+                            .as_unstriped_slot_index(stripe_index, self.stripes.len());
+                        if let Ok(mut slot) = self.take_memory_image_slot(index) {
+                            if slot.reset_with_anon_memory().is_ok() {
+                                self.return_memory_image_slot(index, Some(slot));
+                                released += bytes_resident;
+                            }
+                        }
+                    }
+                    stripe.allocator.free(id, 0);
+                }
                 continue;
             }
 

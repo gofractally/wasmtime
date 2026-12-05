@@ -1622,6 +1622,74 @@ mod test_zero_in_place {
         }
     }
 
+    /// Whether the byte at `at` can be read (asked of the kernel, which
+    /// answers EFAULT for an address it may not read on our behalf).
+    fn readable(mmap: &Arc<Mmap<AlignedLength>>, at: usize) -> bool {
+        unsafe {
+            let mut fds = [0; 2];
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            let written = libc::write(fds[1], mmap.as_ptr().add(at).cast(), 1);
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+            written == 1
+        }
+    }
+
+    /// After a reset, and after the next instantiation, the slot is
+    /// accessible up to the memory's size and not past it: zeros in place
+    /// must not leave more of the slot open than a fresh mapping would.
+    #[test]
+    fn what_is_past_the_memory_is_not_accessible() {
+        let page = crate::runtime::vm::host_page_size();
+        let ty = dummy_memory();
+        let tunables = Tunables {
+            memory_reservation: 4 << 30,
+            // Guard pages, as an engine that elides bounds checks has: then
+            // `instantiate` takes back what is past the memory's size.
+            // (Without them every access is checked and it need not.)
+            memory_guard_size: 64 << 10,
+            ..Tunables::default_miri()
+        };
+        let tunables = MemoryTunables::new(&tunables, MemoryKind::LinearMemory);
+        let keep_bytes = 256 << 10;
+        // Used below, one page either side of, and above what is kept; and
+        // more kept than the slot holds.
+        for (used, keep) in [
+            (192 << 10, keep_bytes),
+            (keep_bytes - page, keep_bytes),
+            (keep_bytes, keep_bytes),
+            (keep_bytes + page, keep_bytes),
+            (1 << 20, keep_bytes),
+            (SLOT, keep_bytes),
+            (1 << 20, 2 * SLOT),
+            (SLOT, 2 * SLOT),
+        ] {
+            let keep = HostAlignedByteCount::new(keep).unwrap();
+            let (mmap, mut slot) = slot();
+            slot.instantiate(64 << 10, None, &ty, &tunables).unwrap();
+            slot.set_heap_limit(used).unwrap();
+            bytes(&mmap, used).fill(0xa5);
+            slot.clear_and_remain_ready(None, keep, |_, _| unreachable!()).unwrap();
+            // Kept: accessible and zero up to min(used, keep); nothing past.
+            let kept = used.min(keep.byte_count());
+            assert!(bytes(&mmap, kept).iter().all(|b| *b == 0), "used {used}");
+            assert!(readable(&mmap, kept - 1));
+            let past = [kept, kept + page, used.saturating_sub(1).max(kept), SLOT - 1];
+            for at in past.into_iter().filter(|at| (kept..SLOT).contains(at)) {
+                assert!(!readable(&mmap, at), "used {used}, keep {keep:?}: byte {at} is accessible after the reset");
+            }
+            // The next instance: one wasm page, and nothing past it.
+            let next = 64 << 10;
+            slot.instantiate(next, None, &ty, &tunables).unwrap();
+            assert!(readable(&mmap, next - 1));
+            for at in [next.next_multiple_of(page), kept.max(next.next_multiple_of(page)), SLOT - 1] {
+                assert!(!readable(&mmap, at), "used {used}: byte {at} is accessible in the next instance");
+            }
+            slot.set_heap_limit(SLOT).unwrap();
+            assert!(bytes(&mmap, SLOT).iter().all(|b| *b == 0), "used {used}: after growing");
+        }
+    }
+
     #[test]
     fn smaller_than_what_is_kept_is_zeroed_in_place() {
         used_then_reset(192 << 10, 256 << 10, 64 << 10);

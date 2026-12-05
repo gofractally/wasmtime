@@ -180,11 +180,13 @@ mod tests {
             memory.data_mut(&mut store)[4..8].copy_from_slice(b"dirt");
         }
 
-        // On platforms whose decommit resets to zero (`DecommitBehavior::Zero`)
-        // a freed slot keeps nothing resident, so there is nothing to release
-        // and only the contents check below applies.
+        // A freed slot keeps its first `linear_memory_keep_resident` bytes
+        // resident on every platform: restored by the kernel on Linux,
+        // zeroed in place where the kernel cannot do that
+        // (`DecommitBehavior::Zero`).
         let resident = metrics.unused_memory_bytes_resident();
-        if resident > 0 {
+        assert!(resident > 0, "a freed slot keeps memory resident");
+        {
             let released = engine.release_idle_pool_memory();
             assert!(
                 released > 0,
@@ -209,6 +211,95 @@ mod tests {
 
         // Releasing with nothing unused is a no-op rather than an error.
         assert_eq!(engine.release_idle_pool_memory(), 0);
+        Ok(())
+    }
+
+    /// Releasing idle memory leaves a slot as a fresh one: what is past
+    /// the next instance's memory is not accessible (an access there traps,
+    /// it does not read or write the slot), and memory it grows into reads
+    /// zero, whatever the instance before wrote there.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_slot_released_while_idle_is_as_a_fresh_one() -> Result<()> {
+        const MODULE: &str = r#"
+            (module
+                (memory (export "memory") 1 4)
+                (func (export "load") (param i32) (result i32) (i32.load8_u (local.get 0)))
+                (func (export "store") (param i32 i32) (i32.store8 (local.get 0) (local.get 1)))
+                (func (export "grow") (param i32) (result i32) (memory.grow (local.get 0)))
+            )
+        "#;
+        // The instance before used one page of the slot, or all four.
+        for (release, pages_before) in [(false, 1), (true, 1), (false, 4), (true, 4)] {
+            let mut pool = PoolingAllocationConfig::new();
+            pool.total_memories(1);
+            pool.max_memory_size(4 << 16);
+            pool.linear_memory_keep_resident(4 << 16);
+            let engine = Engine::new(&Config::new().allocation_strategy(pool))?;
+            let module = Module::new(&engine, MODULE)?;
+            // An instance that writes in every page it has.
+            {
+                let mut store = Store::new(&engine, ());
+                let instance = crate::Instance::new(&mut store, &module, &[])?;
+                let grow = instance.get_typed_func::<i32, i32>(&mut store, "grow")?;
+                let write = instance.get_typed_func::<(i32, i32), ()>(&mut store, "store")?;
+                assert_eq!(grow.call(&mut store, pages_before - 1)?, 1);
+                for page in 0..pages_before {
+                    write.call(&mut store, (page * 65536 + 100, 0xa5))?;
+                }
+            }
+            if release {
+                assert!(engine.release_idle_pool_memory() > 0);
+            }
+            // The one slot again, with one page.
+            let mut store = Store::new(&engine, ());
+            let instance = crate::Instance::new(&mut store, &module, &[])?;
+            let load = instance.get_typed_func::<i32, i32>(&mut store, "load")?;
+            let write = instance.get_typed_func::<(i32, i32), ()>(&mut store, "store")?;
+            let grow = instance.get_typed_func::<i32, i32>(&mut store, "grow")?;
+            assert_eq!(load.call(&mut store, 100)?, 0);
+            for page in 1..4 {
+                assert!(load.call(&mut store, page * 65536 + 100).is_err(), "release {release}, {pages_before} pages before: a load past the memory traps");
+                assert!(write.call(&mut store, (page * 65536 + 200, 0x5a)).is_err(), "release {release}, {pages_before} pages before: a store past the memory traps");
+            }
+            assert_eq!(grow.call(&mut store, 3)?, 1);
+            for at in (0..4 * 65536).step_by(50) {
+                assert_eq!(load.call(&mut store, at)?, 0, "release {release}: byte {at} after growing");
+            }
+        }
+        Ok(())
+    }
+
+    /// Two modules with different data taking turns in one slot: each sees
+    /// its own data and zeros, never the other's or what the other wrote.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn two_modules_in_one_slot_see_only_their_own_data() -> Result<()> {
+        let mut pool = PoolingAllocationConfig::new();
+        pool.total_memories(1);
+        pool.max_memory_size(2 << 16);
+        pool.linear_memory_keep_resident(2 << 16);
+        let engine = Engine::new(&Config::new().allocation_strategy(pool))?;
+        let a = Module::new(&engine, r#"(module (memory (export "memory") 1) (data (i32.const 16) "module a"))"#)?;
+        let b = Module::new(&engine, r#"(module (memory (export "memory") 2) (data (i32.const 70000) "module b"))"#)?;
+        for (i, module) in [&a, &b, &b, &a, &b, &a, &a].into_iter().enumerate() {
+            let is_a = std::ptr::eq(module, &a);
+            let mut store = Store::new(&engine, ());
+            let instance = crate::Instance::new(&mut store, module, &[])?;
+            let memory = instance.get_memory(&mut store, "memory").unwrap();
+            let mut expected = vec![0u8; if is_a { 1 << 16 } else { 2 << 16 }];
+            if is_a {
+                expected[16..24].copy_from_slice(b"module a");
+            } else {
+                expected[70000..70008].copy_from_slice(b"module b");
+            }
+            assert!(memory.data(&store) == &expected[..], "step {i}");
+            memory.data_mut(&mut store).fill(0xa5);
+            if i % 3 == 2 {
+                drop(store);
+                engine.release_idle_pool_memory();
+            }
+        }
         Ok(())
     }
 
