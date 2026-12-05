@@ -625,8 +625,45 @@ impl MemoryImageSlot {
         match vm::decommit_behavior() {
             DecommitBehavior::Zero => {
                 // If we're not on Linux then there's no generic platform way to
-                // reset memory back to its original state, so instead reset memory
-                // back to entirely zeros with an anonymous backing.
+                // reset memory back to its original state. Without an image,
+                // though, the original state is all zeros, and the first
+                // `keep_resident` bytes can be put back by writing zeros over
+                // them, as the Linux path does: the pages stay mapped and
+                // resident for the next instance of this slot, which is then
+                // spared a `mmap` here and a page fault for each of them when
+                // its memory is initialized. Only what is accessible past
+                // `keep_resident` is replaced with a fresh anonymous mapping.
+                //
+                // The slot's invariant holds as after `reset_with_anon_memory`:
+                // `[0, self.accessible)` is read/write and zero, and nothing
+                // past it is accessible or was written since it last was zero
+                // (a guest writes below `self.accessible` only, all of which
+                // is zeroed or remapped here).
+                let keep = keep_resident.min(self.accessible);
+                if self.image.is_none() && !keep.is_zero() {
+                    let keep_bytes = keep.byte_count();
+                    unsafe {
+                        core::ptr::write_bytes(self.base.as_mut_ptr(), 0u8, keep_bytes);
+                    }
+                    if self.accessible > keep {
+                        let rest = self.static_size - keep_bytes;
+                        unsafe {
+                            vm::erase_existing_mapping(
+                                self.base.as_mut_ptr().add(keep_bytes),
+                                rest,
+                            )?;
+                        }
+                        // The `mmap` left that range inaccessible and reset
+                        // its protection key.
+                        let rest = HostAlignedByteCount::new_rounded_up(rest)?;
+                        self.reapply_pkey(keep, rest, false)?;
+                        self.accessible = keep;
+                    }
+                    return Ok(keep_bytes);
+                }
+
+                // Otherwise reset memory back to entirely zeros with an
+                // anonymous backing.
                 //
                 // Additionally the previous image, if any, is dropped here
                 // since it's no longer applicable to this mapping.
@@ -1437,5 +1474,102 @@ mod test {
         write_page(&mut memfd, 5);
         write_page(&mut memfd, 8);
         assert_pristine_after_reset(&mut memfd);
+    }
+}
+
+/// A pooled slot that is reset where memory cannot be put back by the
+/// kernel (`DecommitBehavior::Zero`): the part that is kept resident is
+/// zeroed in place, the rest is mapped afresh, and either way the next
+/// instance finds the slot as a new one would be.
+#[cfg(all(
+    test,
+    unix,
+    not(target_os = "linux"),
+    not(miri),
+    feature = "pooling-allocator"
+))]
+mod test_zero_in_place {
+    use super::*;
+    use crate::runtime::vm::mmap::{AlignedLength, Mmap};
+    use crate::runtime::vm::HostAlignedByteCount;
+    use std::sync::Arc;
+    use wasmtime_environ::{IndexType, Limits, Memory, MemoryKind, Tunables};
+
+    const SLOT: usize = 4 << 20;
+
+    fn dummy_memory() -> Memory {
+        Memory {
+            psizam_execution_profile: 0,
+            idx_type: IndexType::I32,
+            limits: Limits { min: 0, max: None },
+            shared: false,
+            page_size_log2: Memory::DEFAULT_PAGE_SIZE_LOG2,
+        }
+    }
+
+    fn slot() -> (Arc<Mmap<AlignedLength>>, MemoryImageSlot) {
+        let size = HostAlignedByteCount::new(SLOT).unwrap();
+        let mmap = Arc::new(Mmap::accessible_reserved(HostAlignedByteCount::ZERO, size).unwrap());
+        let slot = MemoryImageSlot::create(mmap.zero_offset(), HostAlignedByteCount::ZERO, SLOT, None);
+        (mmap, slot)
+    }
+
+    fn bytes<'a>(mmap: &'a Arc<Mmap<AlignedLength>>, len: usize) -> &'a mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(mmap.as_ptr().cast_mut(), len) }
+    }
+
+    /// An instance that uses `used` bytes and writes every byte of them,
+    /// then the reset with `keep` bytes kept resident, then an instance of
+    /// `next` bytes that grows to the whole slot: all of it reads zero.
+    fn used_then_reset(used: usize, keep: usize, next: usize) {
+        assert_eq!(vm::decommit_behavior(), DecommitBehavior::Zero);
+        let ty = dummy_memory();
+        let tunables = Tunables {
+            memory_reservation: 4 << 30,
+            ..Tunables::default_miri()
+        };
+        let tunables = MemoryTunables::new(&tunables, MemoryKind::LinearMemory);
+        let (mmap, mut slot) = slot();
+        slot.instantiate(64 << 10, None, &ty, &tunables).unwrap();
+        slot.set_heap_limit(used).unwrap();
+        bytes(&mmap, used).fill(0xa5);
+        let keep = HostAlignedByteCount::new(keep).unwrap();
+        let resident = slot
+            .clear_and_remain_ready(None, keep, |_, _| unreachable!("nothing is decommitted here"))
+            .unwrap();
+        assert!(!slot.is_dirty());
+        assert_eq!(resident, keep.byte_count().min(used.next_multiple_of(crate::runtime::vm::host_page_size())));
+        slot.instantiate(next, None, &ty, &tunables).unwrap();
+        assert!(bytes(&mmap, next).iter().all(|b| *b == 0), "the new instance's memory");
+        slot.set_heap_limit(SLOT).unwrap();
+        assert!(bytes(&mmap, SLOT).iter().all(|b| *b == 0), "after it grew to the whole slot");
+        // And the slot is its own again afterwards.
+        bytes(&mmap, SLOT).fill(0x5a);
+        slot.clear_and_remain_ready(None, keep, |_, _| unreachable!()).unwrap();
+        slot.instantiate(64 << 10, None, &ty, &tunables).unwrap();
+        slot.set_heap_limit(SLOT).unwrap();
+        assert!(bytes(&mmap, SLOT).iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn smaller_than_what_is_kept_is_zeroed_in_place() {
+        used_then_reset(192 << 10, 256 << 10, 64 << 10);
+        used_then_reset(192 << 10, 256 << 10, 1 << 20);
+    }
+
+    #[test]
+    fn exactly_what_is_kept() {
+        used_then_reset(256 << 10, 256 << 10, 64 << 10);
+    }
+
+    #[test]
+    fn larger_than_what_is_kept_is_zeroed_and_mapped_afresh() {
+        used_then_reset(1 << 20, 256 << 10, 64 << 10);
+        used_then_reset(SLOT, 256 << 10, 2 << 20);
+    }
+
+    #[test]
+    fn nothing_kept_is_the_whole_slot_mapped_afresh() {
+        used_then_reset(1 << 20, 0, 64 << 10);
     }
 }
